@@ -1,10 +1,11 @@
 import { SelectionModel } from '@angular/cdk/collections';
+import { Location } from '@angular/common';
 import { AfterViewInit, Directive, EventEmitter, inject, OnDestroy, OnInit, Output, ViewChild } from '@angular/core';
 import { MatPaginator, PageEvent } from '@angular/material/paginator';
 import { Sort } from '@angular/material/sort';
 import { ActivatedRoute, Router } from '@angular/router';
-import { BehaviorSubject, Observable, Subscription } from 'rxjs';
-import { share, startWith, switchMap, tap } from 'rxjs/operators';
+import { BehaviorSubject, combineLatest, Observable, of, Subscription } from 'rxjs';
+import { filter, share, startWith, switchMap, take, tap } from 'rxjs/operators';
 import { BaseTableConfig, BaseTableConfigShort, ConfigToDataMapper, ConfigToShortNamesMapper, decodeConfig, encodeConfig, SortEventMapper } from './config';
 import { _afterAfterViewInitActive, _afterOnDestroyActive, _afterOnInitActive, _beforeAfterViewInitActive, _beforeOnDestroyActive, _beforeOnInitActive } from './lifecycle-hooks';
 import { defaultPageSizes, Page, zeroBasedPageOptions } from './page';
@@ -43,6 +44,7 @@ export abstract class NgxMaterialDataTable<
 
   protected readonly router = inject(Router);
   protected readonly route = inject(ActivatedRoute);
+  private readonly location = inject(Location, { optional: true });
 
   protected readonly configFromUrl: ConfigType | undefined;
   protected readonly config: BehaviorSubject<ConfigType>;
@@ -111,7 +113,10 @@ export abstract class NgxMaterialDataTable<
   ) {
     this.pageIdsStorageKey += this.tableName;
 
-    this.configFromUrl = decodeConfig(this.route.snapshot.queryParams[this.tableName], this.configToShortNamesMapper);
+    const rawConfigFromUrl = this.getRawConfigFromUrl();
+    this.configFromUrl = typeof rawConfigFromUrl === 'string'
+      ? decodeConfig(rawConfigFromUrl, this.configToShortNamesMapper)
+      : undefined;
 
     this.initialPageEvent = {
       pageIndex: typeof this.configFromUrl?.pageIndex === 'number'
@@ -286,10 +291,41 @@ export abstract class NgxMaterialDataTable<
     ).subscribe();
   }
 
+  private getRawConfigFromUrl(): string | undefined {
+    const fromSnapshot = this.route.snapshot?.queryParams?.[this.tableName];
+    if (fromSnapshot !== undefined) {
+      return fromSnapshot;
+    }
+
+    // In eagerly rendered / non-lazy components (e.g. AppComponent), the
+    // constructor runs before Router.initialNavigation() finishes, so
+    // ActivatedRoute.snapshot.queryParams is still {}. Fall back to Location.
+    if (!this.router?.navigated && this.location && typeof this.router?.parseUrl === 'function') {
+      try {
+        return this.router.parseUrl(this.location.path())?.queryParams?.[this.tableName];
+      } catch {
+        return undefined;
+      }
+    }
+
+    return undefined;
+  }
+
   private storeConfigInUrl() {
-    this.configSub = this.config.pipe(
-      tap(config => this.configChange.emit(config)),
-      switchMap(config => this.router.navigate([], {
+    // Wait for initial navigation to finish so queryParamsHandling: 'merge'
+    // does not overwrite existing URL query params while routerState is empty.
+    const readyToNavigate$ = this.router.navigated || !this.router.events
+      ? of(true)
+      : this.router.events.pipe(
+          filter(() => this.router.navigated),
+          take(1)
+        );
+
+    this.configSub = combineLatest([
+      this.config.pipe(tap(config => this.configChange.emit(config))),
+      readyToNavigate$
+    ]).pipe(
+      switchMap(([config]) => this.router.navigate([], {
         queryParams: {
           [this.tableName]: encodeConfig(config, this.configToShortNamesMapper)
         },
